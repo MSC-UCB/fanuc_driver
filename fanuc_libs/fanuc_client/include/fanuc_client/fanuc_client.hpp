@@ -53,6 +53,9 @@ struct ForceSensor
 class FanucClient
 {
 public:
+  // # fetch $STMO_GRP[].$MAX_SPE or equivalent, unit [mm/s]
+  uint32_t Vmax_; // max cartesian speed
+
   FanucClient() = delete;
   explicit FanucClient(std::string robot_ip, uint16_t stream_motion_port = 60015, uint16_t rmi_port = 16001,
                        std::unique_ptr<stream_motion::StreamMotionInterface> stream_motion_interface = nullptr,
@@ -101,8 +104,11 @@ public:
     do_motn_ctrl_ = do_motn_ctrl;
   }
 
+  // # parametric maximum velocity and maxpayload of robot, avoid fixed vmax and maxpayload
   bool getLimits(double v_peak, double payload, std::vector<double>& vel_limit, std::vector<double>& acc_limit,
-                 std::vector<double>& jerk_limit) const;
+                 std::vector<double>& jerk_limit,
+                 const uint32_t vmax=2000,
+                 const double maxpayload=7.0) const;
 
   uint32_t getControlPeriod() const;
 
