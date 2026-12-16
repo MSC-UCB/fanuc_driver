@@ -31,15 +31,15 @@ int main()
     std::cout << "FullPayload: " << payload << " kg.\n" << std::endl;
     std::cout << "Velocity limit: " << std::endl;
     for (size_t j=0;j<6;j++) {
-      std::cout << "  J" << j+1 << ": " << vel_limit[j] << std::endl;
+      std::cout << "  J" << j+1 << ": " << vel_limit[j] << " deg/s" << std::endl;
     }
     std::cout << "Acceleration limit: " << std::endl;
     for (size_t j=0;j<6;j++) {
-      std::cout << "  J" << j+1 << ": " << acc_limit[j] << std::endl;
+      std::cout << "  J" << j+1 << ": " << acc_limit[j] << " deg/s^2" << std::endl;
     }
     std::cout << "Jerk limit: " << std::endl;
     for (size_t j=0;j<6;j++) {
-      std::cout << "  J" << j+1 << ": " << jerk_limit[j] << std::endl;
+      std::cout << "  J" << j+1 << ": " << jerk_limit[j] << " deg/s^3" << std::endl;
     }
 
     std::cout << "Sampling time: " << fanuc_client.getControlPeriod() << " ms." << std::endl;
