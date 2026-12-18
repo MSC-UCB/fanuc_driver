@@ -217,7 +217,7 @@ void FanucClient::readStateFromQueue()
   force_sensor_.fs_type = robot_status.fs_type;
 }
 
-void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets)
+void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets, const std::chrono::duration<double>& elapsed_time)
 {
   AssertIsStreaming(is_streaming_);
   readStateFromQueue();
@@ -235,7 +235,8 @@ void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets)
     throw std::invalid_argument("Joint targets size does not match the size of last joint angles.");
   }
   auto cur_time_from_start = std::chrono::high_resolution_clock::now() - start_time_;
-  p_queue_impl_->command_queue_.enqueue({ cur_time_from_start, last_joint_angles_cmd_ });
+  // use time stamp from ros instead of on its own
+  p_queue_impl_->command_queue_.enqueue({ elapsed_time, last_joint_angles_cmd_ });
 }
 
 void FanucClient::writeJointTargetRMI(const Eigen::VectorXd& joint_targets)

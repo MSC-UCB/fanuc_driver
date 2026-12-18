@@ -67,7 +67,8 @@ public:
 
   ~FanucClient();
 
-  void writeJointTarget(const Eigen::VectorXd& joint_targets);
+  // allow ros to write fixed time interval
+  void writeJointTarget(const Eigen::VectorXd& joint_targets, const std::chrono::duration<double>& elapsed_time);
 
   void writeJointTargetRMI(const Eigen::VectorXd& joint_targets);
 
