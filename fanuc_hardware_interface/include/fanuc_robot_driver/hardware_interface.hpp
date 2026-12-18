@@ -132,6 +132,12 @@ private:
   double dummy_rmi_command_;
 
   std::vector<std::string> joint_types_;
+
+  // additional variable for hardware interface logical time (constant time interval)
+  rclcpp::Time logical_time_;
+  rclcpp::Duration step_duration_{0, 0};
+  bool first_cycle_ = true;
+  std::chrono::steady_clock::time_point start_logical_time_;
 };
 
 }  // namespace fanuc_robot_driver

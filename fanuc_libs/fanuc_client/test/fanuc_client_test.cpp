@@ -241,7 +241,8 @@ TEST(FanucClientTest, TestSuccessfulLifecycle)
 
   // Reading/Writing data before starting the stream should throw an error
   const Eigen::VectorXd initial_joint_targets = Eigen::VectorXd::Zero(stream_motion::kMaxAxisNumber);
-  EXPECT_THROW(fanuc_client.writeJointTarget(initial_joint_targets), std::runtime_error);
+  // fit modified fanuc_client definition
+  EXPECT_THROW(fanuc_client.writeJointTarget(initial_joint_targets,std::chrono::duration<double>::zero()), std::runtime_error);
   EXPECT_THROW(fanuc_client.readJointAngles(), std::runtime_error);
 
   // Start the real-time stream with a mock connection
@@ -260,7 +261,8 @@ TEST(FanucClientTest, TestSuccessfulLifecycle)
   Eigen::VectorXd joint_targets = joint_states.array() + 1.0;
   while (joint_states == initial_joint_targets)
   {
-    fanuc_client.writeJointTarget(joint_targets);
+    // fit modified fanuc_client definition
+    fanuc_client.writeJointTarget(joint_targets,std::chrono::duration<double>::zero());
     joint_states = fanuc_client.readJointAngles();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }

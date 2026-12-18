@@ -307,6 +307,31 @@ hardware_interface::CallbackReturn FanucHardwareInterface::on_init(const hardwar
   }
   info_ = info;
 
+  // set hardware interface update rate and time
+  double update_rate = 500.0; // set default update rate
+  auto it = info_.hardware_parameters.find("update_rate");
+  if (it != info_.hardware_parameters.end())
+  {
+    try
+    {
+      update_rate = static_cast<double>(StringToInt("update_rate", it->second));
+      RCLCPP_INFO_STREAM(rclcpp::get_logger(kFRHWInterface),
+                       "Load hardware update_rate: " << update_rate << " Hz");
+    }
+    catch (std::runtime_error& e)
+    {
+      RCLCPP_ERROR(rclcpp::get_logger(kFRHWInterface), "Failed to parse update_rate: %s", e.what());
+      return CallbackReturn::ERROR;
+    }
+  }
+  else
+  {
+    RCLCPP_WARN(rclcpp::get_logger(kFRHWInterface),
+                       "Update rate missing from URDF! Default to 500 Hz");
+  }
+  step_duration_ = rclcpp::Duration::from_seconds(1.0/update_rate); // update exact step size
+  first_cycle_ = true;
+
   // Parse and configure cyclic GPIO from the yaml config.
   const auto config_path_it = info_.hardware_parameters.find("gpio_configuration");
   if (config_path_it != info_.hardware_parameters.end() && !config_path_it->second.empty())
@@ -801,6 +826,23 @@ hardware_interface::return_type FanucHardwareInterface::write(const rclcpp::Time
 
   try
   {
+    // update hardware logic time
+    if (first_cycle_) {
+      logical_time_ = time;
+      first_cycle_ = false;
+      // start_logical_time_ = std::chrono::steady_clock::now();
+      start_logical_time_ = std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(logical_time_.nanoseconds())
+      );
+      logical_time_ += step_duration_;
+    } else {
+      logical_time_ += step_duration_;
+    }
+    std::chrono::time_point<std::chrono::steady_clock> jitter_free_chrono{
+      std::chrono::nanoseconds(logical_time_.nanoseconds())
+    };
+    std::chrono::duration<double> elapsed_duration = jitter_free_chrono - start_logical_time_;
+
     joint_targets_degrees_.array() = (180.0 / M_PI) * joint_targets_.array();
 
     for (size_t i = 0; i < joint_types_.size() && i < static_cast<size_t>(joint_targets_degrees_.size()); ++i)
@@ -810,7 +852,8 @@ hardware_interface::return_type FanucHardwareInterface::write(const rclcpp::Time
         joint_targets_degrees_[i] = joint_targets_[i] * 1000.0;
       }
     }
-    fanuc_client_->writeJointTarget(joint_targets_degrees_);
+    // write to fanuc client with hardware time stamp
+    fanuc_client_->writeJointTarget(joint_targets_degrees_,elapsed_duration);
 
     for (const auto& io_command : io_commands_)
     {

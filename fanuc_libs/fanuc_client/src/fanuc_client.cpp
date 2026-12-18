@@ -25,7 +25,7 @@ struct sigaction FanucClient::previous_sigaction_;
 
 namespace
 {
-constexpr double kFullPayload = 7.0;
+// constexpr double kFullPayload = 7.0; // avoid using fixed fullpayload / maxpayload setting
 constexpr auto kStatusPacketFailureMessage = "Invalid robot status packet. Make sure the robot connected can be "
                                              "reached on the network and is in a running state.";
 constexpr auto kStatusStatusNotReadyMessage = "Stream motion control is not ready. Check if the robot has alarms "
@@ -217,7 +217,7 @@ void FanucClient::readStateFromQueue()
   force_sensor_.fs_type = robot_status.fs_type;
 }
 
-void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets)
+void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets, const std::chrono::duration<double>& elapsed_time)
 {
   AssertIsStreaming(is_streaming_);
   readStateFromQueue();
@@ -235,7 +235,8 @@ void FanucClient::writeJointTarget(const Eigen::VectorXd& joint_targets)
     throw std::invalid_argument("Joint targets size does not match the size of last joint angles.");
   }
   auto cur_time_from_start = std::chrono::high_resolution_clock::now() - start_time_;
-  p_queue_impl_->command_queue_.enqueue({ cur_time_from_start, last_joint_angles_cmd_ });
+  // use time stamp from ros instead of on its own
+  p_queue_impl_->command_queue_.enqueue({ elapsed_time, last_joint_angles_cmd_ });
 }
 
 void FanucClient::writeJointTargetRMI(const Eigen::VectorXd& joint_targets)
@@ -423,13 +424,18 @@ void FanucClient::fetchRobotLimits()
       jerk_limits_no_load_(j, index) = robot_threshold_jerk.no_payload[index];
       jerk_limits_full_load_(j, index) = robot_threshold_jerk.full_payload[index];
     }
+    // # fetch $STMO_GRP[].$MAX_SPE or equivalent, unit [mm/s]
+    Vmax_ = robot_threshold_velocity.max_cartesian_speed;
   }
 }
 
+// fetch robot limit with parametric maximum velocity and payload
 bool FanucClient::getLimits(const double v_peak, const double payload, std::vector<double>& vel_limit,
-                            std::vector<double>& acc_limit, std::vector<double>& jerk_limit) const
+                            std::vector<double>& acc_limit, std::vector<double>& jerk_limit,
+                            const uint32_t vmax,
+                            const double maxpayload) const
 {
-  const double v_max = 2000;
+  const double v_max = static_cast<double>(vmax); // 2000;
   const double v_min = v_max / 20;
   const double num = v_peak * 1.2 - v_min;
   const double denom = 1 / (v_max - v_min);
@@ -452,7 +458,7 @@ bool FanucClient::getLimits(const double v_peak, const double payload, std::vect
   Eigen::VectorXd jerk_limit_full_load =
       idx_frac * (jerk_limits_full_load_.col(idx_u) - jerk_limits_full_load_.col(idx_l)) +
       jerk_limits_full_load_.col(idx_l);
-  const double payload_pct = payload / kFullPayload;
+  const double payload_pct = payload / maxpayload; // replace kFullPayload with user input, e.g. 5 for CRX5, 10 for CRX10
   vel_limit.resize(vel_limit_no_load.size(), 0.0);
   acc_limit.resize(acc_limit_full_load.size(), 0.0);
   jerk_limit.resize(jerk_limit_full_load.size(), 0.0);
