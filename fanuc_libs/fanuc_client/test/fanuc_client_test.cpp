@@ -3,9 +3,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <arpa/inet.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "fanuc_client/fanuc_client.hpp"
 
@@ -318,4 +326,223 @@ TEST(RMISington, OnlyOneInstanceCreated)
   auto rmi_connection_inst3 = fanuc_client::RMISingleton::getRMIInstance();
   EXPECT_NE(rmi_connection_inst2.get(), rmi_connection_inst3.get());
   EXPECT_EQ(rmi_connection_inst3.get(), new_rmi_inst_ptr);
+}
+
+// An RMI server that finishes one command at a time, like the controller: while a slow FRC_Reset is still being
+// executed, every other command that changes the state is answered with "Wait for Command Done".
+class FakeRMIServer
+{
+public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr int kWaitForCommandDone = 2556955;
+
+  FakeRMIServer(std::chrono::milliseconds reset_duration, int program_status, std::chrono::milliseconds busy_at_start,
+                int initialize_error = 0)
+    : reset_duration_(reset_duration)
+    , program_status_(program_status)
+    , busy_until_(Clock::now() + busy_at_start)
+    , initialize_error_(initialize_error)
+    , listener_(listenOnFreePort(port_))
+    , data_listener_(listenOnFreePort(data_port_))
+    , thread_([this] { run(); })
+  {
+  }
+
+  ~FakeRMIServer()
+  {
+    stop_ = true;
+    thread_.join();
+    close(listener_);
+    close(data_listener_);
+  }
+
+  uint16_t port() const
+  {
+    return port_;
+  }
+
+  std::vector<std::string> commands()
+  {
+    std::scoped_lock lock(mutex_);
+    return commands_;
+  }
+
+private:
+  static int listenOnFreePort(uint16_t& port)
+  {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    EXPECT_EQ(listen(fd, 1), 0);
+    socklen_t length = sizeof(address);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length);
+    port = ntohs(address.sin_port);
+    return fd;
+  }
+
+  bool readable(int fd) const
+  {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    timeval wait{ 0, 5000 };
+    return select(fd + 1, &set, nullptr, nullptr, &wait) > 0;
+  }
+
+  static void send(int fd, const std::string& json)
+  {
+    const std::string line = json + "\r\n";
+    (void)!::send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+  }
+
+  void run()
+  {
+    int client = -1, data = -1;
+    bool reset_running = false;
+    std::string buffer;
+    while (!stop_)
+    {
+      if (client < 0 && readable(listener_))
+      {
+        client = accept(listener_, nullptr, nullptr);
+      }
+      if (client >= 0 && data < 0 && readable(client))
+      {
+        char request[256];
+        (void)!recv(client, request, sizeof(request), 0);
+        send(client, R"({"Communication" : "FRC_Connect_STMO", "ErrorID" : 0, "PortNumber" : )" +
+                         std::to_string(data_port_) + R"(, "MajorVersion" : 6, "MinorVersion" : 0})");
+        data = accept(data_listener_, nullptr, nullptr);
+      }
+      if (reset_running && Clock::now() >= busy_until_)
+      {
+        reset_running = false;
+        send(data, R"({"Command" : "FRC_Reset", "ErrorID" : 0})");
+      }
+      if (data < 0 || !readable(data))
+      {
+        continue;
+      }
+      char bytes[1024];
+      const ssize_t size = recv(data, bytes, sizeof(bytes), 0);
+      if (size <= 0)
+      {
+        break;
+      }
+      buffer.append(bytes, size);
+      for (size_t end; (end = buffer.find("\r\n")) != std::string::npos; buffer.erase(0, end + 2))
+      {
+        reset_running = answer(data, buffer.substr(0, end)) || reset_running;
+      }
+    }
+    for (const int fd : { client, data })
+    {
+      if (fd >= 0)
+      {
+        close(fd);
+      }
+    }
+  }
+
+  // Returns true when it starts a reset, which is answered once it is finished.
+  bool answer(int fd, const std::string& request)
+  {
+    const auto is = [&request](const char* name) { return request.find(name) != std::string::npos; };
+    if (is("FRC_Disconnect"))
+    {
+      send(fd, R"({"Communication" : "FRC_Disconnect", "ErrorID" : 0})");
+      return false;
+    }
+    if (is("FRC_GetStatus"))
+    {
+      send(fd, R"({"Command" : "FRC_GetStatus", "ErrorID" : 0, "ServoReady" : 1, "TPMode" : 0, "RMIMotionStatus" : 0, )"
+               R"("ProgramStatus" : )" +
+                   std::to_string(program_status_) +
+                   R"(, "SingleStepMode" : 0, "NumberUTool" : 10, "NextSequenceID" : 1, "NumberUFrame" : 9, )"
+                   R"("Override" : 10})");
+      return false;
+    }
+    for (const char* name : { "FRC_Reset", "FRC_Abort", "FRC_Initialize" })
+    {
+      if (!is(name))
+      {
+        continue;
+      }
+      const bool busy = Clock::now() < busy_until_;
+      {
+        std::scoped_lock lock(mutex_);
+        commands_.push_back(std::string(name) + (busy ? " (busy)" : ""));
+      }
+      if (!busy && is("FRC_Reset"))
+      {
+        busy_until_ = Clock::now() + reset_duration_;
+        return true;
+      }
+      const int error = busy ? kWaitForCommandDone : is("FRC_Initialize") ? initialize_error_ : 0;
+      send(fd, std::string(R"({"Command" : ")") + name + R"(", "ErrorID" : )" + std::to_string(error) +
+                   (is("FRC_Initialize") ? R"(, "GroupMask" : 1})" : "}"));
+    }
+    return false;
+  }
+
+  const std::chrono::milliseconds reset_duration_;
+  const int program_status_;
+  Clock::time_point busy_until_;
+  const int initialize_error_;
+  uint16_t port_ = 0, data_port_ = 0;
+  const int listener_, data_listener_;
+  std::atomic<bool> stop_ = false;
+  std::mutex mutex_;
+  std::vector<std::string> commands_;
+  std::thread thread_;
+};
+
+std::unique_ptr<fanuc_client::FanucClient> connectTo(const FakeRMIServer& server, std::atomic<bool>& stream_connected)
+{
+  return std::make_unique<fanuc_client::FanucClient>(
+      "127.0.0.1", 60015, server.port(), std::make_unique<NiceMockStreamMotionConnection>(stream_connected), nullptr,
+      "UTF-8");
+}
+
+TEST(StartRMI, WaitsForASlowReset)
+{
+  using namespace std::chrono_literals;
+  std::atomic<bool> stream_connected = false;
+  FakeRMIServer server(1500ms, 0, 0ms);
+  auto client = connectTo(server, stream_connected);
+  EXPECT_NO_THROW(client->startRMI());
+  EXPECT_EQ(server.commands(), (std::vector<std::string>{ "FRC_Reset", "FRC_Initialize" }));
+}
+
+TEST(StartRMI, WaitsUntilTheControllerHasFinishedAnEarlierCommand)
+{
+  using namespace std::chrono_literals;
+  std::atomic<bool> stream_connected = false;
+  FakeRMIServer server(10ms, 2, 700ms);  // Busy at first, with a program on hold that is aborted before the reset
+  auto client = connectTo(server, stream_connected);
+  EXPECT_NO_THROW(client->startRMI());
+  const auto commands = server.commands();
+  ASSERT_GE(commands.size(), 4u);
+  EXPECT_EQ(commands.front(), "FRC_Abort (busy)");
+  EXPECT_EQ(std::vector<std::string>(commands.end() - 3, commands.end()),
+            (std::vector<std::string>{ "FRC_Abort", "FRC_Reset", "FRC_Initialize" }));
+}
+
+TEST(StartRMI, ReportsTheControllersError)
+{
+  using namespace std::chrono_literals;
+  std::atomic<bool> stream_connected = false;
+  FakeRMIServer server(10ms, 0, 0ms, 2556934);
+  auto client = connectTo(server, stream_connected);
+  try
+  {
+    client->startRMI();
+    FAIL() << "startRMI() accepted a failed FRC_Initialize";
+  }
+  catch (const std::runtime_error& e)
+  {
+    EXPECT_THAT(e.what(), testing::HasSubstr("Cannot Execute TP program"));
+  }
 }

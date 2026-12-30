@@ -50,7 +50,7 @@ constexpr std::array<std::pair<uint32_t, std::string_view>, 55> kErrorCodes = {
     { 2556952, "RMI is In HOLD State" },
     { 2556953, "Remote Device Disconnected." },
     { 2556954, "Robot is Already Connected." },
-    { 2556955, "Wait for Command Done." },
+    { kErrorWaitForCommandDone, "Wait for Command Done." },
     { 2556956, "Wait for Instruction Done." },
     { 2556957, "Invalid sequence ID number." },
     { 2556958, "Invalid Speed Type." },
@@ -448,7 +448,8 @@ T RMIConnection::getResponsePacket(const std::optional<double> timeout_optional,
 
   if (packet_response.value().ErrorID != 0)
   {
-    throw std::runtime_error(error_message_prefix + "Error: " + LookupErrorCode(packet_response.value().ErrorID));
+    throw RMICommandError(error_message_prefix + "Error: " + LookupErrorCode(packet_response.value().ErrorID),
+                          static_cast<int>(packet_response.value().ErrorID));
   }
 
   return packet_response.value();

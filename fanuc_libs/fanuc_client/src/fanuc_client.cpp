@@ -6,10 +6,13 @@
 #include "fanuc_client/fanuc_client.hpp"
 
 #include <Eigen/Core>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <utility>
 
 #include "fanuc_client/gpio_buffer.hpp"
@@ -46,6 +49,36 @@ void AssertNotStreaming(const std::atomic<bool>& is_streaming)
   {
     throw std::runtime_error(
         "Robot is currently streaming. RMI motion commands cannot be issued when stream motion is active.");
+  }
+}
+
+// A reset or an initialization can take the controller longer than the RMI library's default timeout of 1 s. Giving
+// up on it and sending the next command does not help: the controller answers that one with "Wait for Command Done"
+// until it has finished the first.
+constexpr double kRMICommandTimeout = 10.0;  // s
+constexpr std::chrono::seconds kRMIBusyTimeout{ 15 };
+constexpr std::chrono::milliseconds kRMIBusyRetryPeriod{ 200 };
+
+// Repeats an RMI command that the controller did not take because it is still executing an earlier one.
+template <typename Command>
+void retryWhileBusy(const Command& command)
+{
+  const auto deadline = std::chrono::steady_clock::now() + kRMIBusyTimeout;
+  while (true)
+  {
+    try
+    {
+      command();
+      return;
+    }
+    catch (const rmi::RMICommandError& e)
+    {
+      if (e.errorId() != rmi::kErrorWaitForCommandDone || std::chrono::steady_clock::now() >= deadline)
+      {
+        throw;
+      }
+    }
+    std::this_thread::sleep_for(kRMIBusyRetryPeriod);
   }
 }
 
@@ -473,6 +506,18 @@ bool FanucClient::getLimits(const double v_peak, const double payload, std::vect
 
 void FanucClient::startRMI()
 {
+  const auto abort = [this] { retryWhileBusy([this] { rmi_connection_->abort(kRMICommandTimeout); }); };
+  const auto reset = [this] { retryWhileBusy([this] { rmi_connection_->reset(kRMICommandTimeout); }); };
+  const auto initialize = [this] {
+    retryWhileBusy([this] {
+      rmi_connection_->initializeRemoteMotion(kRMICommandTimeout,
+                                              1,             // groupmask
+                                              std::nullopt,  // rtsa
+                                              std::nullopt   // pltzmode
+      );
+    });
+  };
+
   try
   {
     const auto rmi_status = rmi_connection_->getStatus(std::nullopt);
@@ -489,40 +534,29 @@ void FanucClient::startRMI()
       case 1:  // In Canceled
       case 2:  // In Hold
         // Abort and continue to initialization.
-        rmi_connection_->abort(std::nullopt);
+        abort();
         break;
       default:
         throw std::runtime_error("RMI's ProgramStatus value is strange: " + std::to_string(rmi_status.ProgramStatus));
-        return;
-        break;
     }
   }
   catch (const std::runtime_error& e)
   {
-    throw std::runtime_error("Failed to get RMI status");
-    return;
+    throw std::runtime_error(std::string("Failed to prepare RMI: ") + e.what());
   }
 
   try
   {
-    rmi_connection_->reset(std::nullopt);
-    rmi_connection_->initializeRemoteMotion(std::nullopt,  // timeout
-                                            1,             // groupmask
-                                            std::nullopt,  // rtsa
-                                            std::nullopt   // pltzmode
-    );
+    reset();
+    initialize();
   }
-  catch (const std::runtime_error&)
+  catch (const std::runtime_error& e)
   {
-    std::cout << "Need to reset and abort" << std::endl;
-    rmi_connection_->abort(std::nullopt);
-    rmi_connection_->reset(std::nullopt);
+    std::cout << "Need to reset and abort: " << e.what() << std::endl;
+    abort();
+    reset();
     rmi_connection_->getStatus(std::nullopt);
-    rmi_connection_->initializeRemoteMotion(std::nullopt,  // timeout
-                                            1,             // groupmask
-                                            std::nullopt,  // rtsa
-                                            std::nullopt   // pltzmode
-    );
+    initialize();
   }
   rmi_running_ = true;
 }
