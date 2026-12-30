@@ -9,12 +9,34 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 
 #include "rmi/packets.hpp"
 #include "rmi/struct.hpp"
 
 namespace rmi
 {
+/// The controller is still executing an earlier command and has not taken the new one.
+constexpr int kErrorWaitForCommandDone = 2556955;
+
+/// The controller answered a command with an error.
+class RMICommandError : public std::runtime_error
+{
+public:
+  RMICommandError(const std::string& message, const int error_id) : std::runtime_error(message), error_id_{ error_id }
+  {
+  }
+
+  int errorId() const
+  {
+    return error_id_;
+  }
+
+private:
+  int error_id_;
+};
+
 class RMIConnectionInterface
 {
 public:
